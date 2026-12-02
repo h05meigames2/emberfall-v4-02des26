@@ -1,34 +1,41 @@
-// EMBERFALL v4 — synthesized sound.
-// Every sound is built live with WebAudio oscillators and filtered noise:
-// no audio files, no network. The context is created lazily on the first
-// user gesture (ensureSound) so autoplay policies never block the game.
-// v4 adds a whoosh for the dasher's lunge, a spit for the spitter, an
-// alarm for the boss's telegraphed attacks, and a rising arpeggio as the
-// combo climbs — the kill pitch now follows the combo, not just the foe.
+// EMBERFALL v4 — sound.
+// One job: turn game events into small WebAudio synth blips. No audio
+// files, no network: every sound is an oscillator or a noise burst built
+// on the spot. Safe to call before any user gesture — the context is
+// created lazily and every play call no-ops until it exists.
 
 let ctx = null;
 let master = null;
 let muted = false;
 
+try {
+  muted = localStorage.getItem('emberfall.muted.v4') === '1';
+} catch {
+  muted = false;
+}
+
 export function ensureSound() {
+  if (ctx) {
+    if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    return;
+  }
   try {
-    if (!ctx) {
-      const AC = window.AudioContext || window.webkitAudioContext;
-      if (!AC) return;
-      ctx = new AC();
-      master = ctx.createGain();
-      master.gain.value = 0.5;
-      master.connect(ctx.destination);
-    }
-    if (ctx.state === 'suspended') void ctx.resume();
-  } catch (_err) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    ctx = new AC();
+    master = ctx.createGain();
+    master.gain.value = 0.35;
+    master.connect(ctx.destination);
+  } catch {
     ctx = null;
   }
 }
 
 export function toggleMute() {
   muted = !muted;
-  if (master) master.gain.value = muted ? 0 : 0.5;
+  try {
+    localStorage.setItem('emberfall.muted.v4', muted ? '1' : '0');
+  } catch {}
   return muted;
 }
 
@@ -36,181 +43,161 @@ export function isMuted() {
   return muted;
 }
 
-function ready() {
-  return ctx && !muted && ctx.state === 'running';
+// One oscillator note with an attack/decay envelope. `f2` slides the
+// pitch; `when` delays the note so jingles can chain.
+function tone({ f = 440, f2 = null, dur = 0.1, type = 'sine', vol = 0.15, when = 0 }) {
+  if (!ctx || !master || muted) return;
+  try {
+    const t0 = ctx.currentTime + when;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(Math.max(20, f), t0);
+    if (f2 !== null) osc.frequency.exponentialRampToValueAtTime(Math.max(20, f2), t0 + dur);
+    gain.gain.setValueAtTime(0, t0);
+    gain.gain.linearRampToValueAtTime(vol, t0 + 0.008);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    osc.connect(gain);
+    gain.connect(master);
+    osc.start(t0);
+    osc.stop(t0 + dur + 0.05);
+  } catch {}
 }
 
-// One oscillator note with a fast attack and an exponential decay.
-function note(freq, dur, type, vol, slideTo, delay) {
-  if (!ready()) return;
-  const t0 = ctx.currentTime + (delay || 0);
-  const osc = ctx.createOscillator();
-  const gain = ctx.createGain();
-  osc.type = type || 'sine';
-  osc.frequency.setValueAtTime(freq, t0);
-  if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
-  gain.gain.setValueAtTime(0.0001, t0);
-  gain.gain.exponentialRampToValueAtTime(vol, t0 + 0.012);
-  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-  osc.connect(gain);
-  gain.connect(master);
-  osc.start(t0);
-  osc.stop(t0 + dur + 0.05);
-}
-
-// A short burst of white noise through a low-pass filter.
-function thud(dur, vol, cutoff) {
-  if (!ready()) return;
-  const t0 = ctx.currentTime;
-  const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
-  const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-  const data = buf.getChannelData(0);
-  for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-  const src = ctx.createBufferSource();
-  src.buffer = buf;
-  const filter = ctx.createBiquadFilter();
-  filter.type = 'lowpass';
-  filter.frequency.value = cutoff || 900;
-  const gain = ctx.createGain();
-  gain.gain.setValueAtTime(vol, t0);
-  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-  src.connect(filter);
-  filter.connect(gain);
-  gain.connect(master);
-  src.start(t0);
-}
-
-// A noise sweep that rises (whoosh up) or falls (whoosh down).
-function sweep(dur, vol, fromCutoff, toCutoff) {
-  if (!ready()) return;
-  const t0 = ctx.currentTime;
-  const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
-  const buf = ctx.createBuffer(1, len, ctx.sampleRate);
-  const data = buf.getChannelData(0);
-  for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * (1 - i / len);
-  const src = ctx.createBufferSource();
-  src.buffer = buf;
-  const filter = ctx.createBiquadFilter();
-  filter.type = 'bandpass';
-  filter.frequency.setValueAtTime(fromCutoff, t0);
-  filter.frequency.exponentialRampToValueAtTime(Math.max(40, toCutoff), t0 + dur);
-  const gain = ctx.createGain();
-  gain.gain.setValueAtTime(vol, t0);
-  gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
-  src.connect(filter);
-  filter.connect(gain);
-  gain.connect(master);
-  src.start(t0);
+// A burst of filtered noise: pops, whooshes, booms.
+function noise({ dur = 0.1, vol = 0.2, freq = 1200, f2 = null, type = 'bandpass', when = 0 }) {
+  if (!ctx || !master || muted) return;
+  try {
+    const t0 = ctx.currentTime + when;
+    const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
+    const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = type;
+    filter.frequency.setValueAtTime(freq, t0);
+    if (f2 !== null) filter.frequency.exponentialRampToValueAtTime(Math.max(40, f2), t0 + dur);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(vol, t0);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    src.connect(filter);
+    filter.connect(gain);
+    gain.connect(master);
+    src.start(t0);
+    src.stop(t0 + dur);
+  } catch {}
 }
 
 export function playShoot() {
-  note(920, 0.07, 'square', 0.05, 540);
+  tone({ f: 720, f2: 540, dur: 0.05, type: 'square', vol: 0.07 });
 }
 
 export function playSpreadShoot() {
-  note(880, 0.07, 'square', 0.045, 500);
-  note(1100, 0.06, 'square', 0.035, 640, 0.015);
-  note(700, 0.07, 'square', 0.035, 430, 0.03);
+  tone({ f: 380, f2: 260, dur: 0.07, type: 'sawtooth', vol: 0.09 });
+  tone({ f: 760, f2: 520, dur: 0.05, type: 'square', vol: 0.05 });
 }
 
 export function playHit() {
-  thud(0.06, 0.09, 1400);
-  note(240, 0.05, 'triangle', 0.05, 170);
+  noise({ dur: 0.05, vol: 0.12, freq: 900 });
+  tone({ f: 200, f2: 120, dur: 0.06, type: 'triangle', vol: 0.1 });
 }
 
-// Pitch follows the victim's size and climbs with the combo: a long chain
-// sounds higher and higher, so the player hears the multiplier grow.
-const KILL_PITCH = { ember: 660, dart: 740, dasher: 700, wisp: 520, splitter: 430, spitter: 480, brute: 300, pyre: 140 };
-
 export function playKill(kind, combo) {
-  const base = KILL_PITCH[kind] || 520;
-  const lift = 1 + Math.min(7, Math.max(0, combo - 1)) * 0.06;
-  note(base * lift, 0.16, 'sawtooth', 0.085, base * 0.45);
-  note(base * 1.5 * lift, 0.12, 'triangle', 0.06, base * 0.8);
-  thud(0.12, 0.11, 1100);
+  // Kill pitch climbs with the combo: chains sound like they climb.
+  const step = Math.min(combo || 0, 14);
+  const base = 280 * Math.pow(2, step / 12);
+  if (kind === 'pyre') {
+    tone({ f: 160, f2: 40, dur: 0.5, type: 'sawtooth', vol: 0.28 });
+    noise({ dur: 0.4, vol: 0.25, freq: 300, f2: 60, type: 'lowpass' });
+    tone({ f: 880, f2: 1320, dur: 0.18, type: 'triangle', vol: 0.12, when: 0.05 });
+    return;
+  }
+  tone({ f: base, f2: base * 1.6, dur: 0.09, type: 'triangle', vol: 0.14 });
+  noise({ dur: 0.06, vol: 0.1, freq: 1600 });
 }
 
 export function playComboUp(combo) {
-  // A little rising arpeggio when the chain hits x3, x5 and x8.
-  const root = 523 * Math.pow(1.059, Math.min(7, combo - 1));
-  note(root, 0.1, 'sine', 0.1);
-  note(root * 1.25, 0.1, 'sine', 0.1, undefined, 0.06);
-  note(root * 1.5, 0.16, 'sine', 0.11, undefined, 0.12);
+  const base = 520 * Math.pow(2, Math.min(combo || 5, 15) / 12);
+  tone({ f: base, dur: 0.08, type: 'triangle', vol: 0.12 });
+  tone({ f: base * 1.25, dur: 0.1, type: 'triangle', vol: 0.12, when: 0.07 });
 }
 
 export function playPickup(kind) {
-  if (kind === 'magnet') {
-    note(392, 0.1, 'sine', 0.11);
-    note(587, 0.14, 'sine', 0.11, undefined, 0.07);
-    sweep(0.18, 0.06, 500, 2400);
-    return;
+  // Every power-up gets its own little jingle.
+  if (kind === 'shield') {
+    tone({ f: 523, dur: 0.1, type: 'triangle', vol: 0.14 });
+    tone({ f: 659, dur: 0.1, type: 'triangle', vol: 0.14, when: 0.09 });
+    tone({ f: 784, dur: 0.16, type: 'triangle', vol: 0.14, when: 0.18 });
+  } else if (kind === 'rapid') {
+    tone({ f: 880, dur: 0.05, type: 'square', vol: 0.08 });
+    tone({ f: 1174, dur: 0.05, type: 'square', vol: 0.08, when: 0.05 });
+    tone({ f: 1568, dur: 0.09, type: 'square', vol: 0.08, when: 0.1 });
+  } else if (kind === 'spread') {
+    tone({ f: 392, dur: 0.12, type: 'sawtooth', vol: 0.1 });
+    tone({ f: 587, dur: 0.12, type: 'sawtooth', vol: 0.1, when: 0.08 });
+    tone({ f: 784, dur: 0.18, type: 'sawtooth', vol: 0.1, when: 0.16 });
+  } else if (kind === 'magnet') {
+    tone({ f: 300, f2: 900, dur: 0.22, type: 'sine', vol: 0.14 });
+  } else if (kind === 'heart') {
+    tone({ f: 659, dur: 0.12, type: 'triangle', vol: 0.14 });
+    tone({ f: 831, dur: 0.2, type: 'triangle', vol: 0.14, when: 0.1 });
+  } else {
+    tone({ f: 660, dur: 0.1, type: 'triangle', vol: 0.12 });
   }
-  if (kind === 'spread') {
-    note(523, 0.08, 'square', 0.07);
-    note(659, 0.08, 'square', 0.07, undefined, 0.06);
-    note(784, 0.08, 'square', 0.07, undefined, 0.12);
-    note(1047, 0.16, 'square', 0.08, undefined, 0.18);
-    return;
-  }
-  note(523, 0.09, 'sine', 0.11);
-  note(659, 0.09, 'sine', 0.11, undefined, 0.07);
-  note(784, 0.16, 'sine', 0.12, undefined, 0.14);
 }
 
 export function playHurt() {
-  note(120, 0.32, 'sawtooth', 0.15, 52);
-  thud(0.28, 0.19, 500);
+  tone({ f: 110, f2: 70, dur: 0.25, type: 'sawtooth', vol: 0.22 });
+  noise({ dur: 0.2, vol: 0.18, freq: 400, f2: 120, type: 'lowpass' });
 }
 
 export function playHorn() {
-  note(196, 0.28, 'triangle', 0.12);
-  note(294, 0.42, 'triangle', 0.12, undefined, 0.22);
+  tone({ f: 196, dur: 0.4, type: 'sawtooth', vol: 0.12 });
+  tone({ f: 294, dur: 0.5, type: 'sawtooth', vol: 0.12, when: 0.12 });
 }
 
 export function playBossHorn() {
-  note(65, 0.9, 'sawtooth', 0.15, 49);
-  note(98, 0.9, 'sawtooth', 0.09, 73, 0.08);
-  thud(0.8, 0.09, 300);
+  tone({ f: 98, dur: 0.9, type: 'sawtooth', vol: 0.16 });
+  tone({ f: 147, dur: 0.9, type: 'sawtooth', vol: 0.14, when: 0.1 });
+  tone({ f: 104, dur: 0.9, type: 'sawtooth', vol: 0.1, when: 0.05 });
 }
 
-// The boss telegraphs an attack: two alarm tones before it fires.
 export function playAlarm() {
-  note(880, 0.14, 'square', 0.07);
-  note(880, 0.14, 'square', 0.07, undefined, 0.2);
-  note(660, 0.22, 'square', 0.06, undefined, 0.4);
+  tone({ f: 880, dur: 0.11, type: 'square', vol: 0.1 });
+  tone({ f: 660, dur: 0.11, type: 'square', vol: 0.1, when: 0.13 });
+  tone({ f: 880, dur: 0.11, type: 'square', vol: 0.1, when: 0.26 });
 }
 
 export function playBossAttack() {
-  thud(0.35, 0.18, 420);
-  note(98, 0.4, 'sawtooth', 0.13, 55);
+  tone({ f: 200, f2: 900, dur: 0.35, type: 'sawtooth', vol: 0.14 });
+  noise({ dur: 0.35, vol: 0.2, freq: 500, f2: 90, type: 'lowpass', when: 0.05 });
 }
 
 export function playDash() {
-  sweep(0.22, 0.11, 300, 3200);
+  noise({ dur: 0.18, vol: 0.14, freq: 400, f2: 2400 });
 }
 
 export function playSpit() {
-  note(340, 0.12, 'triangle', 0.08, 140);
-  thud(0.08, 0.05, 800);
+  tone({ f: 320, f2: 130, dur: 0.12, type: 'sine', vol: 0.12 });
 }
 
 export function playGlobPop() {
-  note(520, 0.08, 'triangle', 0.07, 780);
-  thud(0.05, 0.05, 2000);
+  tone({ f: 480, f2: 980, dur: 0.07, type: 'square', vol: 0.09 });
+  noise({ dur: 0.05, vol: 0.08, freq: 2000 });
 }
 
 export function playWaveClear() {
-  const steps = [523, 659, 784, 1047];
-  steps.forEach((freq, i) => note(freq, 0.14, 'sine', 0.11, undefined, i * 0.08));
+  const notes = [523, 659, 784, 1046];
+  notes.forEach((f, i) => tone({ f, dur: 0.12, type: 'triangle', vol: 0.13, when: i * 0.09 }));
 }
 
 export function playPause() {
-  note(440, 0.08, 'sine', 0.08);
-  note(330, 0.12, 'sine', 0.08, undefined, 0.08);
+  tone({ f: 440, dur: 0.07, type: 'sine', vol: 0.1 });
 }
 
 export function playGameOver() {
-  const steps = [392, 330, 262, 196];
-  steps.forEach((freq, i) => note(freq, 0.34, 'triangle', 0.12, undefined, i * 0.22));
-  thud(0.9, 0.07, 240);
+  const notes = [440, 349, 293, 220];
+  notes.forEach((f, i) => tone({ f, dur: 0.24, type: 'triangle', vol: 0.14, when: i * 0.2 }));
 }

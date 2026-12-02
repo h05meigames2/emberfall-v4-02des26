@@ -1,121 +1,132 @@
-// EMBERFALL v4 — tuning table.
-// Every number that balances the game lives here and nowhere else, so a
-// difficulty tweak is one edit in one place. v4 adds the DASHER and the
-// SPITTER, spread-shot and magnet power-ups, and a busier boss.
+// EMBERFALL v4 — tuning and constants.
+// One job: hold every number the rest of the game reads, so balance lives
+// in exactly one place. Nothing here runs; the other modules import these
+// values and never hard-code their own copies.
 
 export const ARENA_W = 960;
 export const ARENA_H = 600;
 export const LIGHTHOUSE_X = 480;
 export const LIGHTHOUSE_Y = 300;
 export const LIGHTHOUSE_R = 42;
-
 export const STEP = 1 / 60;
 
+// The keeper: how fast he walks, how big he is, how his lantern fires.
+// `radius` is load-bearing: drops are only collected inside it, and foes
+// only touch him inside it.
 export const KEEPER = {
-  radius: 14,
-  speed: 285,
-  shotGap: 0.16,
-  rapidGap: 0.07,
-  shotSpeed: 580,
+  speed: 255,
+  radius: 13,
+  fireGap: 0.16,
+  shotSpeed: 560,
+  shotDamage: 1,
   shotRadius: 4,
-  shotLife: 0.85,
-  spreadAngle: 0.15,
 };
 
-export const LIGHTS = {
-  start: 3,
-  max: 5,
-  shieldSeconds: 8,
-  rapidSeconds: 6,
-  spreadSeconds: 9,
-  magnetSeconds: 10,
-};
+// The lighthouse's health: one LIGHT per hit it takes.
+export const LIGHTS = { start: 3, max: 3 };
 
-// One entry per enemy kind. `label` is the display name the game-over
-// screen uses to explain what killed the lighthouse.
+// Enemy table. Every kind: hit points, cruise speed, body radius, score.
+// The boss ('pyre') lives here too because spawn.js builds it through
+// the same makeFoe path as every other foe.
 export const ENEMY_TYPES = {
-  ember:    { radius: 10, hp: 1, speed: 116, score: 100, color: '#ffb347', core: '#fff3c4', label: 'an EMBER' },
-  dart:     { radius: 9,  hp: 1, speed: 212, score: 120, color: '#7dffd4', core: '#eafff6', label: 'a DART' },
-  dasher:   { radius: 11, hp: 2, speed: 96,  score: 180, color: '#ff9d2e', core: '#ffe9c4', label: 'a DASHER' },
-  wisp:     { radius: 15, hp: 2, speed: 86,  score: 150, color: '#ff5e3a', core: '#ffd9c4', label: 'a WISP' },
-  splitter: { radius: 18, hp: 3, speed: 68,  score: 250, color: '#8fd0ff', core: '#eaf6ff', label: 'a SPLITTER' },
-  spitter:  { radius: 14, hp: 2, speed: 74,  score: 200, color: '#a4ff5e', core: '#f0ffd9', label: 'a SPITTER' },
-  brute:    { radius: 24, hp: 5, speed: 50,  score: 400, color: '#c86bff', core: '#f2e6ff', label: 'a BRUTE' },
-  pyre:     { radius: 46, hp: 46, speed: 30, score: 2000, color: '#ff2e63', core: '#ffe9a8', label: 'the PYRE LORD' },
+  ember: { hp: 1, speed: 52, radius: 11, score: 10 },
+  dart: { hp: 1, speed: 96, radius: 9, score: 15 },
+  dasher: { hp: 2, speed: 46, radius: 12, score: 25 },
+  wisp: { hp: 1, speed: 66, radius: 10, score: 20 },
+  splitter: { hp: 3, speed: 44, radius: 15, score: 30 },
+  spitter: { hp: 2, speed: 40, radius: 13, score: 30 },
+  brute: { hp: 8, speed: 30, radius: 22, score: 60 },
+  pyre: { hp: 46, speed: 26, radius: 34, score: 500 },
 };
 
-// Dasher behaviour: drift in, wind up on a telegraphed line, then lunge.
+// Dasher behaviour: drift in, freeze and telegraph, then lunge.
 export const DASHER = {
-  windupSeconds: 0.55,
-  dashSeconds: 0.42,
-  dashSpeed: 430,
-  recoverSeconds: 0.9,
-  triggerRange: 330,
+  trigger: 215, // start the windup this close to the lighthouse
+  windup: 0.55, // seconds the red telegraph shows before the lunge
+  dashSpeed: 540,
+  dashTime: 0.32,
+  recover: 0.9, // seconds of slow drift after a lunge
+  chase: 46, // drift speed while closing in
 };
 
-// Spitter behaviour: hold a ring around the tower and lob globs at it.
+// Spitter behaviour: hold a ring around the lighthouse and lob globs.
 export const SPITTER = {
-  holdRange: 265,
-  spitGap: 2.7,
-  globSpeed: 150,
-  globRadius: 7,
+  hold: 250, // preferred distance from the lighthouse
+  spitMin: 2.6,
+  spitMax: 3.9, // seconds between globs, rolled per spit
+  globSpeed: 155,
+  globRadius: 8,
 };
 
-// The Pyre Lord's telegraphed attacks, one every few seconds.
+// The Pyre Lord: one per wave multiple of 5, 46 HP, telegraphed attacks.
 export const BOSS = {
-  attackGap: 6.5,
-  telegraphSeconds: 1.25,
-  volleyCount: 9,
-  volleySpeed: 210,
-  summonCount: 6,
-  minionGap: 4.5,
+  hp: 46,
+  attackGap: 5.5, // seconds between attacks, jittered ±15%
+  telegraph: 1.15, // seconds of warning before an attack lands
+  volleyShots: 9, // EMBER VOLLEY: fireballs in a fan
+  volleySpeed: 215,
+  summonCount: 6, // SUMMON RING: embers raised around the boss
+  minionGap: 7, // seconds between lone ember reinforcements
+  hoverDist: 190, // how far from the lighthouse the boss parks
 };
 
+// Pickups. `duration` is seconds the effect lasts; heart is instant.
 export const PICKUP_TYPES = {
-  shield: { radius: 13, color: '#4dd8ff', text: 'S', word: 'SHIELD' },
-  rapid:  { radius: 13, color: '#ffe14d', text: 'R', word: 'RAPID FIRE' },
-  spread: { radius: 13, color: '#ff9d2e', text: 'W', word: 'SPREAD SHOT' },
-  magnet: { radius: 13, color: '#c86bff', text: 'M', word: 'MAGNET' },
-  heart:  { radius: 13, color: '#ff5e7a', text: '+', word: '+1 LIGHT' },
+  shield: { duration: 12, label: 'SHIELD', color: '#6ec6ff' },
+  rapid: { duration: 8, label: 'RAPID FIRE', color: '#ffe066' },
+  spread: { duration: 9, label: 'SPREAD SHOT', color: '#ff9a3c' },
+  magnet: { duration: 10, label: 'MAGNET', color: '#c792ff' },
+  heart: { duration: 0, label: '+1 LIGHT', color: '#ff6b81' },
 };
 
+// Scoring: kill values live in ENEMY_TYPES; the rest lives here.
 export const SCORING = {
-  comboWindow: 2.5,
-  comboCap: 8,
-  clearBonus: 250,
-  closeCallRadius: 170,
-  closeCallBonus: 50,
-  globKill: 25,
+  comboWindow: 3, // seconds a kill chain stays alive
+  comboStep: 5, // extra points per combo level on a kill
+  waveClear: 50,
+  globPop: 5,
+  bossBonus: 250,
 };
 
-// Wave n: gentle early ramp, then a steady climb. Every 5th wave is a BOSS
-// wave: the PYRE LORD leads the swarm and attacks on a telegraph.
+// Wave n: how many foes, how fast they arrive, how fast they move, the
+// mix of kinds, and whether the Pyre Lord shows up.
 export function wavePlan(n) {
   const boss = n % 5 === 0;
-  const total = boss ? 6 + n : 5 + n * 2;
-  const gap = Math.max(0.5, 1.5 - n * 0.08);
-  const speedMul = Math.min(1.6, 0.85 + (n - 1) * 0.05);
-  // Mix weights shift as waves go on: darts wave 2, dashers wave 2,
-  // splitters wave 3, spitters wave 4, brutes wave 4.
-  const mix = { ember: 0.44, dart: 0, dasher: 0, wisp: 0.36, splitter: 0, spitter: 0, brute: 0 };
-  if (n >= 2) { mix.dart = 0.12; mix.dasher = 0.10; mix.ember = 0.30; mix.wisp = 0.28; }
-  if (n >= 3) { mix.splitter = 0.10; mix.wisp = 0.22; }
-  if (n >= 4) {
-    mix.spitter = 0.08;
-    mix.brute = Math.min(0.20, 0.04 + n * 0.015);
-    mix.ember -= 0.04;
+  const total = Math.min(6 + n * 3, 48);
+  const gap = Math.max(0.38, 1.05 - n * 0.05);
+  const speedMul = Math.min(1 + (n - 1) * 0.045, 1.8);
+  const raw = { ember: 1 };
+  if (n >= 2) {
+    raw.dart = 0.55;
+    raw.wisp = 0.5;
   }
+  if (n >= 3) raw.dasher = 0.45;
+  if (n >= 4) {
+    raw.splitter = 0.4;
+    raw.spitter = 0.4;
+  }
+  if (n >= 5) raw.brute = 0.35;
+  let sum = 0;
+  for (const k of Object.keys(raw)) sum += raw[k];
+  const mix = {};
+  for (const k of Object.keys(raw)) mix[k] = raw[k] / sum;
   return { total, gap, speedMul, mix, boss };
 }
 
+// Night palette for the arena.
 export const PALETTE = {
-  bg: '#05060f',
-  deep: '#0a1030',
-  star: '#cdd8ff',
-  score: '#ffe9a8',
-  dim: '#8fa3cc',
-  danger: '#ff3b30',
-  ok: '#7dff9e',
+  skyTop: '#070a18',
+  skyBottom: '#131a3a',
+  star: '#cfe4ff',
+  ember: '#ff9a3c',
+  gold: '#ffd166',
+  teal: '#5eead4',
+  keeper: '#7df0d4',
+  lighthouse: '#e8d9a0',
+  danger: '#ff4d5e',
+  wisp: '#bfe3ff',
+  glob: '#7cfc9a',
+  shield: '#6ec6ff',
 };
 
 export const BEST_KEY = 'emberfall.best.v4';

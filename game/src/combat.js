@@ -1,103 +1,293 @@
-// EMBERFALL v4 — rules tick.
-// One job: advance one fixed step of play — keeper, shots, foes, boss
-// attacks, pickups, scoring, waves — and nothing else. Drawing lives in
-// draw.js, sound in sound.js, spawning decisions in spawn.js. v4 adds the
-// dasher's telegraphed lunge, the spitter's globs, the Pyre Lord's
-// telegraphed volley and summon, spread-shot and magnet power-ups, debris
-// explosions and hit-stop on big kills.
+// EMBERFALL v4 — combat rules.
+// One job: advance the game one fixed step. Keeper movement and fire,
+// every enemy's AI, bullets, boss attacks, collisions, drops, combos,
+// waves and the game-over call. It only touches the state fields that
+// state.js defines, and every roll draws from the state's seeded rng,
+// so a seeded run replays identically.
 
 import {
   ARENA_W, ARENA_H, LIGHTHOUSE_X, LIGHTHOUSE_Y, LIGHTHOUSE_R,
-  KEEPER, LIGHTS, ENEMY_TYPES, PICKUP_TYPES, SCORING, DASHER, SPITTER, BOSS,
+  KEEPER, LIGHTS, DASHER, SPITTER, BOSS, PICKUP_TYPES, SCORING,
 } from './config.js';
 import { finishRun } from './state.js';
-import { spawnFoe, spawnBoss, splitFoe, beginWave, maybeDrop, makeFoe } from './spawn.js';
+import { beginWave, spawnFoe, spawnBoss, makeFoe, splitFoe, maybeDrop } from './spawn.js';
 import {
   playShoot, playSpreadShoot, playHit, playKill, playComboUp, playPickup,
-  playHurt, playWaveClear, playDash, playSpit, playGlobPop, playAlarm, playBossAttack,
+  playHurt, playAlarm, playBossAttack, playDash, playSpit, playGlobPop,
+  playWaveClear, playGameOver,
 } from './sound.js';
-import { range } from './rng.js';
 
-function dist2(ax, ay, bx, by) {
-  const dx = ax - bx;
-  const dy = ay - by;
-  return dx * dx + dy * dy;
-}
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
 
-// --- keeper ---------------------------------------------------------------
+const FOE_COLOR = {
+  ember: '#ff9a3c',
+  dart: '#ffd166',
+  dasher: '#ff5d73',
+  wisp: '#bfe3ff',
+  splitter: '#c792ff',
+  spitter: '#7cfc9a',
+  brute: '#ff8c42',
+  pyre: '#ff2d55',
+};
 
-function moveKeeper(s, input, dt) {
-  const k = s.keeper;
-  k.x += input.moveX * KEEPER.speed * dt;
-  k.y += input.moveY * KEEPER.speed * dt;
-  if (k.x < KEEPER.radius) k.x = KEEPER.radius;
-  if (k.x > ARENA_W - KEEPER.radius) k.x = ARENA_W - KEEPER.radius;
-  if (k.y < KEEPER.radius) k.y = KEEPER.radius;
-  if (k.y > ARENA_H - KEEPER.radius) k.y = ARENA_H - KEEPER.radius;
-  k.aim = input.aimAngle(k);
-  // Fading motion trail, newest first.
-  k.trail.unshift({ x: k.x, y: k.y });
-  if (k.trail.length > 12) k.trail.pop();
-}
-
-function fireIfHeld(s, input, dt) {
-  const k = s.keeper;
-  k.cooldown -= dt;
-  if (!input.firing || k.cooldown > 0) return;
-  const gap = s.rapidLeft > 0 ? KEEPER.rapidGap : KEEPER.shotGap;
-  k.cooldown = gap;
-  const spread = s.spreadLeft > 0;
-  const angles = spread ? [-KEEPER.spreadAngle, 0, KEEPER.spreadAngle] : [0];
-  for (const off of angles) {
-    const a = k.aim + off;
-    const nx = Math.cos(a);
-    const ny = Math.sin(a);
-    s.shotsFired.push({
-      x: k.x + nx * (KEEPER.radius + 6),
-      y: k.y + ny * (KEEPER.radius + 6),
-      vx: nx * KEEPER.shotSpeed,
-      vy: ny * KEEPER.shotSpeed,
-      life: KEEPER.shotLife,
-      r: KEEPER.shotRadius,
+function burst(s, x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = s.rng() * Math.PI * 2;
+    const v = speed * (0.3 + s.rng() * 0.7);
+    s.sparks.push({
+      x, y,
+      vx: Math.cos(a) * v,
+      vy: Math.sin(a) * v,
+      life: 0.35 + s.rng() * 0.3,
+      max: 0.65,
+      color,
+      size: 1.5 + s.rng() * 2.5,
     });
   }
-  s.shots += 1;
-  if (spread) playSpreadShoot();
-  else playShoot();
 }
 
-// --- shots ----------------------------------------------------------------
-
-function advanceShots(s, dt) {
-  for (const shot of s.shotsFired) {
-    shot.x += shot.vx * dt;
-    shot.y += shot.vy * dt;
-    shot.life -= dt;
+function debrisBurst(s, x, y, kind) {
+  const color = FOE_COLOR[kind] || '#ff9a3c';
+  for (let i = 0; i < 5; i++) {
+    const a = s.rng() * Math.PI * 2;
+    const v = 60 + s.rng() * 140;
+    s.debris.push({
+      x, y,
+      vx: Math.cos(a) * v,
+      vy: Math.sin(a) * v - 60,
+      rot: s.rng() * Math.PI * 2,
+      vr: (s.rng() - 0.5) * 12,
+      life: 0.6 + s.rng() * 0.5,
+      max: 1.1,
+      color,
+      size: 3 + s.rng() * 4,
+    });
   }
-  s.shotsFired = s.shotsFired.filter(
-    (shot) => shot.life > 0 && shot.x > -30 && shot.x < ARENA_W + 30
-      && shot.y > -30 && shot.y < ARENA_H + 30,
-  );
 }
 
-// --- foes -----------------------------------------------------------------
-
-function hatchMinion(s, boss) {
-  if (s.foes.length >= 42) return;
-  const ang = s.rng() * Math.PI * 2;
-  const child = makeFoe(s, 'ember', boss.x + Math.cos(ang) * 56, boss.y + Math.sin(ang) * 56);
-  child.speed *= 1.15;
-  s.foes.push(child);
+function addFloat(s, x, y, text, color) {
+  s.floats.push({ x, y, text, life: 0.9, max: 0.9, color: color || '#ffd166' });
 }
 
-function fireBossVolley(s, boss) {
-  const base = Math.atan2(LIGHTHOUSE_Y - boss.y, LIGHTHOUSE_X - boss.x);
-  for (let i = 0; i < BOSS.volleyCount; i++) {
-    const a = base + (i - (BOSS.volleyCount - 1) / 2) * 0.22;
+function killFoe(s, idx) {
+  const f = s.foes[idx];
+  s.foes.splice(idx, 1);
+  const bonus = Math.min(s.combo, 12) * SCORING.comboStep;
+  const gain = f.score + bonus;
+  s.score += gain;
+  s.kills += 1;
+  s.combo += 1;
+  s.comboLeft = SCORING.comboWindow;
+  if (s.combo > s.bestCombo) {
+    s.bestCombo = s.combo;
+    if (s.combo >= 5 && s.combo % 5 === 0) playComboUp(s.combo);
+  }
+  addFloat(s, f.x, f.y, '+' + gain, '#ffd166');
+  burst(s, f.x, f.y, FOE_COLOR[f.kind] || '#ff9a3c', 14, 200);
+  debrisBurst(s, f.x, f.y, f.kind);
+  s.shakeLeft = Math.max(s.shakeLeft, 0.12);
+  s.shakeMag = 4;
+  if (f.kind === 'splitter') splitFoe(s, f);
+  if (f.kind === 'pyre') {
+    s.score += SCORING.bossBonus;
+    addFloat(s, f.x, f.y - 34, 'BOSS +' + SCORING.bossBonus, '#ff5d73');
+    s.shakeLeft = 0.4;
+    s.shakeMag = 9;
+    s.hitStop = 0.12;
+  }
+  maybeDrop(s, f.x, f.y, f.kind);
+  playKill(f.kind, s.combo);
+}
+
+function collectDrop(s, d) {
+  const def = PICKUP_TYPES[d.kind];
+  if (d.kind === 'heart') {
+    s.lights = Math.min(LIGHTS.max, s.lights + 1);
+    addFloat(s, d.x, d.y - 10, '+1 LIGHT', def.color);
+  } else if (d.kind === 'shield') {
+    s.shieldLeft = def.duration;
+    addFloat(s, d.x, d.y - 10, 'SHIELD', def.color);
+  } else if (d.kind === 'rapid') {
+    s.rapidLeft = def.duration;
+    addFloat(s, d.x, d.y - 10, 'RAPID FIRE', def.color);
+  } else if (d.kind === 'spread') {
+    s.spreadLeft = def.duration;
+    addFloat(s, d.x, d.y - 10, 'SPREAD SHOT', def.color);
+  } else if (d.kind === 'magnet') {
+    s.magnetLeft = def.duration;
+    addFloat(s, d.x, d.y - 10, 'MAGNET', def.color);
+  }
+  playPickup(d.kind);
+}
+
+function updateKeeper(s, input, dt) {
+  const k = s.keeper;
+  const mx = input.moveX || 0;
+  const my = input.moveY || 0;
+  k.x = clamp(k.x + mx * KEEPER.speed * dt, KEEPER.radius, ARENA_W - KEEPER.radius);
+  k.y = clamp(k.y + my * KEEPER.speed * dt, KEEPER.radius, ARENA_H - KEEPER.radius);
+  if (input.aimAngle) k.aim = input.aimAngle(k);
+  k.trail.unshift({ x: k.x, y: k.y, life: 0.22 });
+  if (k.trail.length > 16) k.trail.pop();
+  for (const t of k.trail) t.life -= dt;
+  k.trail = k.trail.filter((t) => t.life > 0);
+
+  k.cooldown -= dt;
+  if (input.firing && k.cooldown <= 0) {
+    const gap = KEEPER.fireGap * (s.rapidLeft > 0 ? 0.55 : 1);
+    k.cooldown = gap;
+    const spread = s.spreadLeft > 0;
+    const angles = spread ? [-0.17, 0, 0.17] : [0];
+    for (const off of angles) {
+      const a = k.aim + off;
+      s.shotsFired.push({
+        x: k.x + Math.cos(a) * 18,
+        y: k.y + Math.sin(a) * 18,
+        vx: Math.cos(a) * KEEPER.shotSpeed,
+        vy: Math.sin(a) * KEEPER.shotSpeed,
+        r: KEEPER.shotRadius,
+        dmg: KEEPER.shotDamage,
+        life: 1.1,
+      });
+    }
+    s.shots += angles.length;
+    if (spread) playSpreadShoot();
+    else playShoot();
+  }
+}
+
+function updateShots(s, dt) {
+  for (let i = s.shotsFired.length - 1; i >= 0; i--) {
+    const b = s.shotsFired[i];
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    b.life -= dt;
+    if (b.life <= 0 || b.x < -20 || b.x > ARENA_W + 20 || b.y < -20 || b.y > ARENA_H + 20) {
+      s.shotsFired.splice(i, 1);
+      continue;
+    }
+    let consumed = false;
+    // Globs can be shot out of the sky; fireballs cannot.
+    for (let j = s.foeShots.length - 1; j >= 0; j--) {
+      const g = s.foeShots[j];
+      if (g.kind !== 'glob') continue;
+      const dx = g.x - b.x;
+      const dy = g.y - b.y;
+      const rr = g.r + b.r;
+      if (dx * dx + dy * dy < rr * rr) {
+        s.foeShots.splice(j, 1);
+        s.shotsFired.splice(i, 1);
+        consumed = true;
+        s.globsPopped += 1;
+        s.score += SCORING.globPop;
+        addFloat(s, g.x, g.y, '+' + SCORING.globPop, '#7cfc9a');
+        burst(s, g.x, g.y, '#7cfc9a', 8, 120);
+        playGlobPop();
+        break;
+      }
+    }
+    if (consumed) continue;
+    for (let j = s.foes.length - 1; j >= 0; j--) {
+      const f = s.foes[j];
+      const dx = f.x - b.x;
+      const dy = f.y - b.y;
+      const rr = f.radius + b.r;
+      if (dx * dx + dy * dy < rr * rr) {
+        s.shotsFired.splice(i, 1);
+        s.hits += 1;
+        f.hp -= b.dmg;
+        f.flash = 0.09;
+        burst(s, b.x, b.y, '#ffd166', 4, 90);
+        playHit();
+        if (f.hp <= 0) killFoe(s, j);
+        break;
+      }
+    }
+  }
+}
+
+function updateDasher(s, f, dt, dL, ux, uy) {
+  f.modeIn -= dt;
+  if (f.mode === 'chase') {
+    f.x += ux * DASHER.chase * dt;
+    f.y += uy * DASHER.chase * dt;
+    if (dL < DASHER.trigger) {
+      f.mode = 'windup';
+      f.modeIn = DASHER.windup;
+      f.dashX = LIGHTHOUSE_X;
+      f.dashY = LIGHTHOUSE_Y;
+    }
+  } else if (f.mode === 'windup') {
+    if (f.modeIn <= 0) {
+      f.mode = 'dash';
+      f.modeIn = DASHER.dashTime;
+      const dx = f.dashX - f.x;
+      const dy = f.dashY - f.y;
+      const d = Math.hypot(dx, dy) || 1;
+      f.dashX = dx / d;
+      f.dashY = dy / d;
+      playDash();
+    }
+  } else if (f.mode === 'dash') {
+    f.x += f.dashX * DASHER.dashSpeed * dt;
+    f.y += f.dashY * DASHER.dashSpeed * dt;
+    if (f.modeIn <= 0) {
+      f.mode = 'recover';
+      f.modeIn = DASHER.recover;
+    }
+  } else {
+    // recover: slow drift back toward the lighthouse.
+    f.x += ux * f.speed * 0.4 * dt;
+    f.y += uy * f.speed * 0.4 * dt;
+    if (f.modeIn <= 0) f.mode = 'chase';
+  }
+}
+
+function updateSpitter(s, f, dt, dL, ux, uy) {
+  const hold = SPITTER.hold;
+  let mx = 0;
+  let my = 0;
+  if (dL > hold + 50) {
+    mx = ux;
+    my = uy;
+  } else if (dL < hold - 50) {
+    mx = -ux;
+    my = -uy;
+  } else {
+    // Strafe sideways at holding range.
+    const sw = Math.sin(s.clock * 1.1 + f.wobble);
+    mx = -uy * sw * 0.6;
+    my = ux * sw * 0.6;
+  }
+  f.x += mx * f.speed * dt;
+  f.y += my * f.speed * dt;
+  f.spitIn -= dt;
+  if (f.spitIn <= 0 && dL < 420) {
+    f.spitIn = SPITTER.spitMin + s.rng() * (SPITTER.spitMax - SPITTER.spitMin);
+    const gx = LIGHTHOUSE_X - f.x;
+    const gy = LIGHTHOUSE_Y - f.y;
+    const gd = Math.hypot(gx, gy) || 1;
+    s.foeShots.push({
+      kind: 'glob',
+      x: f.x,
+      y: f.y,
+      vx: (gx / gd) * SPITTER.globSpeed,
+      vy: (gy / gd) * SPITTER.globSpeed,
+      r: SPITTER.globRadius,
+      life: 8,
+    });
+    playSpit();
+  }
+}
+
+function fireVolley(s, f) {
+  const base = Math.atan2(LIGHTHOUSE_Y - f.y, LIGHTHOUSE_X - f.x);
+  for (let i = 0; i < BOSS.volleyShots; i++) {
+    const a = base + (i - (BOSS.volleyShots - 1) / 2) * 0.22;
     s.foeShots.push({
       kind: 'fireball',
-      x: boss.x + Math.cos(a) * (boss.radius + 8),
-      y: boss.y + Math.sin(a) * (boss.radius + 8),
+      x: f.x,
+      y: f.y,
       vx: Math.cos(a) * BOSS.volleySpeed,
       vy: Math.sin(a) * BOSS.volleySpeed,
       r: 9,
@@ -106,414 +296,286 @@ function fireBossVolley(s, boss) {
   }
 }
 
-function bossSummonRing(s, boss) {
+function summonRing(s, f) {
   for (let i = 0; i < BOSS.summonCount; i++) {
     const a = (i / BOSS.summonCount) * Math.PI * 2;
-    const child = makeFoe(s, 'ember', boss.x + Math.cos(a) * 70, boss.y + Math.sin(a) * 70);
-    s.foes.push(child);
+    const m = makeFoe(s, 'ember', f.x + Math.cos(a) * 56, f.y + Math.sin(a) * 56);
+    s.foes.push(m);
   }
+  burst(s, f.x, f.y, '#ff5d73', 20, 240);
 }
 
-function bossAttack(s, boss, dt) {
-  if (boss.telegraph) {
-    boss.telegraph.left -= dt;
-    if (boss.telegraph.left <= 0) {
-      if (boss.telegraph.kind === 'volley') fireBossVolley(s, boss);
-      else bossSummonRing(s, boss);
-      playBossAttack();
-      boss.telegraph = null;
-      boss.attackIn = BOSS.attackGap * range(s.rng, 0.9, 1.15);
-    }
-    return;
-  }
-  boss.attackIn -= dt;
-  if (boss.attackIn <= 0) {
-    const kind = s.rng() < 0.55 ? 'volley' : 'summon';
-    boss.telegraph = { kind, left: BOSS.telegraphSeconds };
-    playAlarm();
-  }
-  boss.minionIn -= dt;
-  if (boss.minionIn <= 0) {
-    boss.minionIn = BOSS.minionGap;
-    hatchMinion(s, boss);
-  }
-}
-
-function advanceDasher(s, foe, dt) {
-  const dx = LIGHTHOUSE_X - foe.x;
-  const dy = LIGHTHOUSE_Y - foe.y;
+function updateBoss(s, f, dt, dL, ux, uy) {
+  // Park at hover distance from the lighthouse, drifting slowly.
+  const tx = LIGHTHOUSE_X - ux * BOSS.hoverDist;
+  const ty = LIGHTHOUSE_Y - uy * BOSS.hoverDist;
+  const dx = tx - f.x;
+  const dy = ty - f.y;
   const d = Math.hypot(dx, dy) || 1;
-  if (foe.mode === 'chase') {
-    foe.vx = (dx / d) * foe.speed;
-    foe.vy = (dy / d) * foe.speed;
-    if (d < DASHER.triggerRange) {
-      foe.mode = 'windup';
-      foe.modeIn = DASHER.windupSeconds;
-      foe.dashX = dx / d;
-      foe.dashY = dy / d;
-    }
-  } else if (foe.mode === 'windup') {
-    // Frozen, trembling, drawing a bead on the tower — the telegraph.
-    foe.vx = 0;
-    foe.vy = 0;
-    foe.modeIn -= dt;
-    if (foe.modeIn <= 0) {
-      foe.mode = 'dash';
-      foe.modeIn = DASHER.dashSeconds;
-      playDash();
-    }
-  } else if (foe.mode === 'dash') {
-    foe.vx = foe.dashX * DASHER.dashSpeed;
-    foe.vy = foe.dashY * DASHER.dashSpeed;
-    foe.modeIn -= dt;
-    if (foe.modeIn <= 0) {
-      foe.mode = 'recover';
-      foe.modeIn = DASHER.recoverSeconds;
+  const sp = Math.min(f.speed, d * 2);
+  f.x += (dx / d) * sp * dt;
+  f.y += (dy / d) * sp * dt;
+  // Lone ember reinforcements on a slow timer.
+  f.minionIn -= dt;
+  if (f.minionIn <= 0) {
+    f.minionIn = BOSS.minionGap;
+    const m = makeFoe(s, 'ember', f.x + 40, f.y);
+    m.speed *= 1.1;
+    s.foes.push(m);
+  }
+  if (f.telegraph) {
+    f.telegraph.left -= dt;
+    if (f.telegraph.left <= 0) {
+      const kind = f.telegraph.kind;
+      f.telegraph = null;
+      if (kind === 'volley') fireVolley(s, f);
+      else summonRing(s, f);
+      playBossAttack();
+      f.attackIn = BOSS.attackGap * (0.85 + s.rng() * 0.3);
     }
   } else {
-    foe.vx = (dx / d) * foe.speed * 0.3;
-    foe.vy = (dy / d) * foe.speed * 0.3;
-    foe.modeIn -= dt;
-    if (foe.modeIn <= 0) foe.mode = 'chase';
-  }
-  foe.x += foe.vx * dt;
-  foe.y += foe.vy * dt;
-}
-
-function advanceSpitter(s, foe, dt) {
-  const dx = LIGHTHOUSE_X - foe.x;
-  const dy = LIGHTHOUSE_Y - foe.y;
-  const d = Math.hypot(dx, dy) || 1;
-  const nx = dx / d;
-  const ny = dy / d;
-  // Hold a ring around the tower, strafing sideways; lob a glob on a timer.
-  let radial = 0;
-  if (d > SPITTER.holdRange + 24) radial = 1;
-  else if (d < SPITTER.holdRange - 40) radial = -0.7;
-  const side = Math.sin(s.clock * 1.1 + foe.wobble) > 0 ? 1 : -1;
-  foe.vx = nx * foe.speed * radial + -ny * foe.speed * 0.55 * side;
-  foe.vy = ny * foe.speed * radial + nx * foe.speed * 0.55 * side;
-  foe.x += foe.vx * dt;
-  foe.y += foe.vy * dt;
-  foe.spitIn -= dt;
-  if (foe.spitIn <= 0) {
-    foe.spitIn = SPITTER.spitGap * range(s.rng, 0.9, 1.1);
-    s.foeShots.push({
-      kind: 'glob',
-      x: foe.x + nx * (foe.radius + 6),
-      y: foe.y + ny * (foe.radius + 6),
-      vx: nx * SPITTER.globSpeed,
-      vy: ny * SPITTER.globSpeed,
-      r: SPITTER.globRadius,
-      life: 6,
-    });
-    playSpit();
-  }
-}
-
-function advanceFoes(s, dt) {
-  for (const foe of s.foes) {
-    if (foe.kind === 'dasher') {
-      advanceDasher(s, foe, dt);
-    } else if (foe.kind === 'spitter') {
-      advanceSpitter(s, foe, dt);
-    } else {
-      const dx = LIGHTHOUSE_X - foe.x;
-      const dy = LIGHTHOUSE_Y - foe.y;
-      const d = Math.hypot(dx, dy) || 1;
-      // Sideways sway: darts zigzag hard, the rest drift gently.
-      const sway = Math.sin(s.clock * 2.4 + foe.wobble) * foe.wobbleAmp;
-      foe.vx = (dx / d) * foe.speed + (-dy / d) * sway;
-      foe.vy = (dy / d) * foe.speed + (dx / d) * sway;
-      foe.x += foe.vx * dt;
-      foe.y += foe.vy * dt;
+    f.attackIn -= dt;
+    if (f.attackIn <= 0) {
+      // Alternate attacks so both are always seen: a volley, then a
+      // summon, then a volley again. Players can read the pattern.
+      const kind = f.lastAttack === 'volley' ? 'summon' : 'volley';
+      f.lastAttack = kind;
+      f.telegraph = { kind, left: BOSS.telegraph };
+      playAlarm();
     }
-    if (foe.flash > 0) foe.flash -= dt;
-    if (foe.kind === 'pyre') bossAttack(s, foe, dt);
   }
 }
 
-function advanceFoeShots(s, dt) {
-  for (const shot of s.foeShots) {
-    shot.x += shot.vx * dt;
-    shot.y += shot.vy * dt;
-    shot.life -= dt;
-  }
-  s.foeShots = s.foeShots.filter(
-    (shot) => shot.life > 0 && shot.x > -40 && shot.x < ARENA_W + 40
-      && shot.y > -40 && shot.y < ARENA_H + 40,
-  );
-}
+function updateFoes(s, dt) {
+  for (let i = s.foes.length - 1; i >= 0; i--) {
+    const f = s.foes[i];
+    if (f.flash > 0) f.flash -= dt;
+    const dxL = LIGHTHOUSE_X - f.x;
+    const dyL = LIGHTHOUSE_Y - f.y;
+    const dL = Math.hypot(dxL, dyL) || 1;
+    const ux = dxL / dL;
+    const uy = dyL / dL;
 
-// --- combat ---------------------------------------------------------------
+    if (f.kind === 'dasher') updateDasher(s, f, dt, dL, ux, uy);
+    else if (f.kind === 'spitter') updateSpitter(s, f, dt, dL, ux, uy);
+    else if (f.kind === 'pyre') updateBoss(s, f, dt, dL, ux, uy);
+    else {
+      // Straight chasers with a sine wobble across their path.
+      const wob = Math.sin(s.clock * 1.8 + f.wobble);
+      const vx = ux * f.speed + -uy * wob * f.wobbleAmp * 0.6;
+      const vy = uy * f.speed + ux * wob * f.wobbleAmp * 0.6;
+      f.x += vx * dt;
+      f.y += vy * dt;
+    }
 
-function burstRing(s, x, y, radius, color) {
-  s.sparks.push({ x, y, r: radius, max: radius * 3.4, left: 0.45, life: 0.45, color });
-}
-
-function burstDebris(s, x, y, radius, color) {
-  const count = Math.min(18, 6 + Math.floor(radius / 3));
-  for (let i = 0; i < count; i++) {
-    const a = s.rng() * Math.PI * 2;
-    const sp = range(s.rng, 60, 60 + radius * 9);
-    s.debris.push({
-      x, y,
-      vx: Math.cos(a) * sp,
-      vy: Math.sin(a) * sp - 40,
-      r: range(s.rng, 1.5, 3.5 + radius * 0.06),
-      left: range(s.rng, 0.35, 0.7),
-      life: 0.7,
-      color,
-    });
-  }
-}
-
-function floatText(s, x, y, text, color, size) {
-  s.floats.push({ x, y, text, left: 1.0, life: 1.0, color, size: size || 15 });
-}
-
-function awardKill(s, foe) {
-  // Chain: a kill inside the window raises the multiplier, capped at x8.
-  if (s.comboLeft > 0) s.combo = Math.min(s.combo + 1, SCORING.comboCap);
-  else s.combo = 1;
-  s.comboLeft = SCORING.comboWindow;
-  if (s.combo > s.bestCombo) s.bestCombo = s.combo;
-
-  let points = foe.score * s.combo;
-  const nearTower = dist2(foe.x, foe.y, LIGHTHOUSE_X, LIGHTHOUSE_Y)
-    < SCORING.closeCallRadius * SCORING.closeCallRadius;
-  if (nearTower) points += SCORING.closeCallBonus;
-  s.score += points;
-  s.kills += 1;
-  floatText(s, foe.x, foe.y - foe.radius - 6, '+' + points, '#ffe9a8');
-  if (nearTower) floatText(s, foe.x, foe.y - foe.radius - 26, 'CLOSE CALL +50', '#7dff9e');
-  if (s.combo === 3 || s.combo === 5 || s.combo === 8) {
-    floatText(s, foe.x, foe.y - foe.radius - 46, 'COMBO x' + s.combo + '!', '#7dff9e', 18);
-    playComboUp(s.combo);
-  }
-  burstRing(s, foe.x, foe.y, foe.radius, ENEMY_TYPES[foe.kind].color);
-  burstDebris(s, foe.x, foe.y, foe.radius, ENEMY_TYPES[foe.kind].color);
-  if (foe.kind === 'splitter') splitFoe(s, foe);
-  maybeDrop(s, foe.x, foe.y, foe.kind);
-  playKill(foe.kind, s.combo);
-  // Hit-stop: the world freezes for a beat on the big kills.
-  if (foe.kind === 'pyre') s.hitStop = Math.max(s.hitStop, 0.12);
-  else if (foe.kind === 'brute') s.hitStop = Math.max(s.hitStop, 0.07);
-  else if (foe.kind === 'splitter') s.hitStop = Math.max(s.hitStop, 0.045);
-  if (s.shakeLeft < 0.12) {
-    s.shakeLeft = 0.12;
-    s.shakeMag = 8;
-  }
-}
-
-function resolveShotHits(s) {
-  for (const shot of s.shotsFired) {
-    if (shot.life <= 0) continue;
-    let spent = false;
-    for (const foe of s.foes) {
-      if (foe.hp <= 0) continue;
-      const rr = foe.radius + shot.r;
-      if (dist2(shot.x, shot.y, foe.x, foe.y) < rr * rr) {
-        shot.life = 0;
-        foe.hp -= 1;
-        foe.flash = 0.12;
-        s.hits += 1;
-        burstRing(s, shot.x, shot.y, 5, '#fff3c4');
+    // Foe reaches the lighthouse: it burns out on the wall.
+    const hx = f.x - LIGHTHOUSE_X;
+    const hy = f.y - LIGHTHOUSE_Y;
+    const rrL = LIGHTHOUSE_R + f.radius - 4;
+    if (hx * hx + hy * hy < rrL * rrL) {
+      s.foes.splice(i, 1);
+      burst(s, f.x, f.y, FOE_COLOR[f.kind] || '#ff9a3c', 16, 220);
+      debrisBurst(s, f.x, f.y, f.kind);
+      if (s.shieldLeft > 0) {
+        addFloat(s, f.x, f.y - 14, 'BLOCKED', '#6ec6ff');
         playHit();
-        if (foe.hp <= 0) awardKill(s, foe);
-        spent = true;
-        break;
+      } else {
+        s.lights -= 1;
+        s.deathBy = f.kind;
+        s.damageFlash = 0.6;
+        s.shakeLeft = 0.4;
+        s.shakeMag = 8;
+        s.combo = 0;
+        s.comboLeft = 0;
+        playHurt();
+      }
+      continue;
+    }
+
+    // Foe touches the keeper: the keeper body-blocks it, breaking combo.
+    const kx = f.x - s.keeper.x;
+    const ky = f.y - s.keeper.y;
+    const rrK = KEEPER.radius + f.radius;
+    if (kx * kx + ky * ky < rrK * rrK) {
+      if (f.kind === 'pyre') {
+        // The boss shoves the keeper away instead of dying.
+        const d = Math.hypot(kx, ky) || 1;
+        s.keeper.x = clamp(s.keeper.x - (kx / d) * 46, KEEPER.radius, ARENA_W - KEEPER.radius);
+        s.keeper.y = clamp(s.keeper.y - (ky / d) * 46, KEEPER.radius, ARENA_H - KEEPER.radius);
+        s.combo = 0;
+        s.comboLeft = 0;
+        s.shakeLeft = 0.2;
+        s.shakeMag = 6;
+        playHurt();
+      } else {
+        s.foes.splice(i, 1);
+        burst(s, f.x, f.y, FOE_COLOR[f.kind] || '#ff9a3c', 10, 160);
+        s.combo = 0;
+        s.comboLeft = 0;
+        playHit();
+      }
+      continue;
+    }
+  }
+}
+
+function updateFoeShots(s, dt) {
+  for (let i = s.foeShots.length - 1; i >= 0; i--) {
+    const g = s.foeShots[i];
+    g.x += g.vx * dt;
+    g.y += g.vy * dt;
+    g.life -= dt;
+    let dead = g.life <= 0 || g.x < -30 || g.x > ARENA_W + 30 || g.y < -30 || g.y > ARENA_H + 30;
+    if (!dead) {
+      const dxL = g.x - LIGHTHOUSE_X;
+      const dyL = g.y - LIGHTHOUSE_Y;
+      const rrL = LIGHTHOUSE_R + g.r;
+      if (dxL * dxL + dyL * dyL < rrL * rrL) {
+        dead = true;
+        if (s.shieldLeft > 0) {
+          burst(s, g.x, g.y, '#6ec6ff', 8, 120);
+          playHit();
+        } else {
+          s.lights -= 1;
+          s.deathBy = g.kind === 'glob' ? 'spitter glob' : 'pyre volley';
+          s.damageFlash = 0.6;
+          s.shakeLeft = 0.35;
+          s.shakeMag = 8;
+          burst(s, g.x, g.y, '#ff4d5e', 12, 180);
+          playHurt();
+        }
       }
     }
-    if (spent) continue;
-    // Keeper shots can pop globs and fireballs mid-air.
-    for (const glob of s.foeShots) {
-      const rr = glob.r + shot.r;
-      if (dist2(shot.x, shot.y, glob.x, glob.y) < rr * rr) {
-        shot.life = 0;
-        glob.life = 0;
-        s.globsPopped += 1;
-        s.score += SCORING.globKill;
-        floatText(s, glob.x, glob.y - 10, '+' + SCORING.globKill, '#a4ff5e', 12);
-        burstRing(s, glob.x, glob.y, glob.r, '#a4ff5e');
-        playGlobPop();
-        break;
+    if (!dead) {
+      const dxK = g.x - s.keeper.x;
+      const dyK = g.y - s.keeper.y;
+      const rrK = KEEPER.radius + g.r;
+      if (dxK * dxK + dyK * dyK < rrK * rrK) {
+        dead = true;
+        s.combo = 0;
+        s.comboLeft = 0;
+        s.shakeLeft = Math.max(s.shakeLeft, 0.15);
+        s.shakeMag = 5;
+        burst(s, g.x, g.y, '#ffd166', 8, 120);
+        playHit();
       }
     }
+    if (dead) s.foeShots.splice(i, 1);
   }
-  s.shotsFired = s.shotsFired.filter((shot) => shot.life > 0);
-  s.foes = s.foes.filter((foe) => foe.hp > 0);
-  s.foeShots = s.foeShots.filter((shot) => shot.life > 0);
 }
 
-// A foe that touches the tower while the shield holds burns up harmlessly;
-// otherwise the tower loses a light.
-function towerStrike(s, x, y, label) {
-  if (s.shieldLeft > 0) {
-    burstRing(s, x, y, 14, '#4dd8ff');
-    floatText(s, x, y - 24, 'BLOCKED', '#4dd8ff');
-    playHit();
-    return false;
-  }
-  s.lights -= 1;
-  s.damageFlash = 0.5;
-  s.shakeLeft = 0.55;
-  s.shakeMag = 16;
-  burstRing(s, LIGHTHOUSE_X, LIGHTHOUSE_Y, LIGHTHOUSE_R, '#ff3b30');
-  playHurt();
-  if (s.lights <= 0) {
-    finishRun(s, label);
-    return true;
-  }
-  return false;
-}
-
-function resolveTowerHits(s) {
-  for (const foe of s.foes) {
-    const reach = LIGHTHOUSE_R + foe.radius * 0.75;
-    if (dist2(foe.x, foe.y, LIGHTHOUSE_X, LIGHTHOUSE_Y) >= reach * reach) continue;
-    foe.hp = 0;
-    if (towerStrike(s, foe.x, foe.y, ENEMY_TYPES[foe.kind].label)) return;
-  }
-  s.foes = s.foes.filter((foe) => foe.hp > 0);
-  for (const shot of s.foeShots) {
-    const reach = LIGHTHOUSE_R + shot.r;
-    if (dist2(shot.x, shot.y, LIGHTHOUSE_X, LIGHTHOUSE_Y) >= reach * reach) continue;
-    shot.life = 0;
-    if (towerStrike(s, shot.x, shot.y, shot.kind === 'fireball' ? 'the PYRE LORD' : 'a SPITTER')) return;
-  }
-  s.foeShots = s.foeShots.filter((shot) => shot.life > 0);
-}
-
-// --- pickups --------------------------------------------------------------
-
-function collectDrops(s, dt) {
-  const k = s.keeper;
-  for (const drop of s.drops) {
-    // The magnet drags nearby drops toward the keeper.
-    if (s.magnetLeft > 0) {
-      const dx = k.x - drop.x;
-      const dy = k.y - drop.y;
-      const d = Math.hypot(dx, dy);
-      if (d > 1 && d < 240) {
-        const pull = 420 * (1 - d / 240) + 120;
-        drop.x += (dx / d) * pull * dt;
-        drop.y += (dy / d) * pull * dt;
-      }
+function updateDrops(s, dt) {
+  for (let i = s.drops.length - 1; i >= 0; i--) {
+    const d = s.drops[i];
+    if (s.clock - d.born > 30) {
+      s.drops.splice(i, 1);
+      continue;
     }
-    // The keeper object carries no radius of its own: the arena radius
-    // lives in config. (Using k.radius here is undefined, and undefined
-    // poisons the comparison to NaN, which would collect every drop on
-    // the screen the moment it spawns.)
-    const rr = KEEPER.radius + PICKUP_TYPES[drop.kind].radius + 8;
-    if (dist2(drop.x, drop.y, k.x, k.y) >= rr * rr) continue;
-    drop.taken = true;
-    if (drop.kind === 'shield') s.shieldLeft = LIGHTS.shieldSeconds;
-    else if (drop.kind === 'rapid') s.rapidLeft = LIGHTS.rapidSeconds;
-    else if (drop.kind === 'spread') s.spreadLeft = LIGHTS.spreadSeconds;
-    else if (drop.kind === 'magnet') s.magnetLeft = LIGHTS.magnetSeconds;
-    else if (drop.kind === 'heart') s.lights = Math.min(LIGHTS.max, s.lights + 1);
-    floatText(s, k.x, k.y - 26, PICKUP_TYPES[drop.kind].word, PICKUP_TYPES[drop.kind].color);
-    burstRing(s, drop.x, drop.y, 16, PICKUP_TYPES[drop.kind].color);
-    playPickup(drop.kind);
+    const dx = s.keeper.x - d.x;
+    const dy = s.keeper.y - d.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    if (s.magnetLeft > 0 && dist < 240 && dist > 1) {
+      d.x += (dx / dist) * 330 * dt;
+      d.y += (dy / dist) * 330 * dt;
+    }
+    // Collected only when the keeper is actually close: KEEPER.radius
+    // is the whole point — a drop is never vacuumed from across the map.
+    if (dist < KEEPER.radius + 16) {
+      collectDrop(s, d);
+      s.drops.splice(i, 1);
+    }
   }
-  s.drops = s.drops.filter(
-    (drop) => !drop.taken && s.clock - drop.born < 12,
-  );
 }
 
-// --- waves ----------------------------------------------------------------
+function updateParticles(s, dt) {
+  for (let i = s.sparks.length - 1; i >= 0; i--) {
+    const p = s.sparks[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vx *= 0.92;
+    p.vy *= 0.92;
+    p.life -= dt;
+    if (p.life <= 0) s.sparks.splice(i, 1);
+  }
+  for (let i = s.debris.length - 1; i >= 0; i--) {
+    const p = s.debris[i];
+    p.vy += 420 * dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.rot += p.vr * dt;
+    p.life -= dt;
+    if (p.life <= 0 || p.y > ARENA_H + 20) s.debris.splice(i, 1);
+  }
+  for (let i = s.floats.length - 1; i >= 0; i--) {
+    const p = s.floats[i];
+    p.y -= 26 * dt;
+    p.life -= dt;
+    if (p.life <= 0) s.floats.splice(i, 1);
+  }
+}
 
-function updateWaveClock(s, dt) {
+export function tickGame(s, input, dt) {
+  if (s.phase !== 'playing') return;
+  if (s.hitStop > 0) {
+    s.hitStop -= dt;
+    return;
+  }
+  s.clock += dt;
+  s.runTime += dt;
+
+  if (s.bannerLeft > 0) s.bannerLeft -= dt;
+  if (s.comboLeft > 0) {
+    s.comboLeft -= dt;
+    if (s.comboLeft <= 0) s.combo = 0;
+  }
+  for (const k of ['shieldLeft', 'rapidLeft', 'spreadLeft', 'magnetLeft']) {
+    if (s[k] > 0) s[k] -= dt;
+  }
+  if (s.shakeLeft > 0) s.shakeLeft -= dt;
+  if (s.damageFlash > 0) s.damageFlash -= dt;
+
+  // Wave flow: open the next wave, or count down between waves.
+  if (!s.waveRunning && !s.betweenWaves) beginWave(s, s.wave + 1);
   if (s.betweenWaves) {
     s.betweenIn -= dt;
     if (s.betweenIn <= 0) {
       s.betweenWaves = false;
       beginWave(s, s.wave + 1);
     }
-    return;
   }
-  if (!s.waveRunning) return;
-  if (s.spawned < s.toSpawn) {
-    s.spawnIn -= dt;
-    if (s.spawnIn <= 0) {
-      if (s.bossWave && !s.bossSpawned) spawnBoss(s);
-      else spawnFoe(s);
-      s.spawned += 1;
-      s.spawnIn = s.spawnGap;
+  if (s.waveRunning) {
+    if (s.bossWave && !s.bossSpawned) spawnBoss(s);
+    if (s.spawned < s.toSpawn) {
+      s.spawnIn -= dt;
+      if (s.spawnIn <= 0) {
+        spawnFoe(s);
+        s.spawned += 1;
+        s.spawnIn = s.spawnGap * (0.75 + s.rng() * 0.5);
+      }
     }
-  } else if (s.foes.length === 0 && s.foeShots.length === 0) {
-    // Wave cleared: bonus, banner, breather, then the next wave.
-    s.score += SCORING.clearBonus;
+  }
+
+  updateKeeper(s, input, dt);
+  updateShots(s, dt);
+  updateFoes(s, dt);
+  updateFoeShots(s, dt);
+  updateDrops(s, dt);
+  updateParticles(s, dt);
+
+  // Wave cleared: every foe spawned, none left standing.
+  if (s.waveRunning && s.spawned >= s.toSpawn && s.foes.length === 0) {
+    const bonus = SCORING.waveClear + s.wave * 10;
+    s.score += bonus;
+    s.banner = 'WAVE ' + s.wave + ' CLEAR  +' + bonus;
+    s.bannerLeft = 2.4;
     s.waveRunning = false;
     s.betweenWaves = true;
-    s.betweenIn = 2.4;
-    s.banner = 'WAVE ' + s.wave + ' CLEAR  +' + SCORING.clearBonus;
-    s.bannerLeft = 2.2;
+    s.betweenIn = 2.6;
     playWaveClear();
   }
-}
 
-// --- particles ------------------------------------------------------------
-
-function tickParticles(s, dt) {
-  for (const spark of s.sparks) {
-    spark.left -= dt;
-    spark.r += 130 * dt;
+  if (s.lights <= 0 && s.phase === 'playing') {
+    finishRun(s, s.deathBy || 'the dark');
+    playGameOver();
   }
-  s.sparks = s.sparks.filter((spark) => spark.left > 0);
-  for (const d of s.debris) {
-    d.left -= dt;
-    d.x += d.vx * dt;
-    d.y += d.vy * dt;
-    d.vy += 260 * dt;
-    d.vx *= 0.985;
-  }
-  s.debris = s.debris.filter((d) => d.left > 0);
-  for (const f of s.floats) {
-    f.left -= dt;
-    f.y -= 34 * dt;
-  }
-  s.floats = s.floats.filter((f) => f.left > 0);
-}
-
-function tickTimers(s, dt) {
-  if (s.shieldLeft > 0) s.shieldLeft -= dt;
-  if (s.rapidLeft > 0) s.rapidLeft -= dt;
-  if (s.spreadLeft > 0) s.spreadLeft -= dt;
-  if (s.magnetLeft > 0) s.magnetLeft -= dt;
-  if (s.shakeLeft > 0) s.shakeLeft -= dt;
-  if (s.damageFlash > 0) s.damageFlash -= dt;
-  if (s.bannerLeft > 0) s.bannerLeft -= dt;
-  if (s.comboLeft > 0) {
-    s.comboLeft -= dt;
-    if (s.comboLeft <= 0) s.combo = 0;
-  }
-}
-
-// --- main tick ------------------------------------------------------------
-
-export function tickGame(s, input, dt) {
-  if (s.phase === 'over') {
-    // The loop keeps calling us on the game-over screen: only the
-    // particles keep moving. (game.js owns the clock here.)
-    tickParticles(s, dt);
-    return;
-  }
-  if (s.phase !== 'playing') return;
-
-  s.clock += dt;
-  s.runTime += dt;
-  tickTimers(s, dt);
-  moveKeeper(s, input, dt);
-  fireIfHeld(s, input, dt);
-  advanceShots(s, dt);
-  advanceFoes(s, dt);
-  advanceFoeShots(s, dt);
-  resolveShotHits(s);
-  resolveTowerHits(s);
-  if (s.phase !== 'playing') return; // the tower just fell
-  collectDrops(s, dt);
-  updateWaveClock(s, dt);
-  tickParticles(s, dt);
 }
