@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>EMBERFALL — Defend the Last Lighthouse</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #05060f;
+    height: 100%;
+    overflow: hidden;
+  }
+  body {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: "Segoe UI", Verdana, sans-serif;
+  }
+  #stage {
+    position: relative;
+    width: min(100vw, calc(100vh * 8 / 5), 1280px);
+    aspect-ratio: 8 / 5;
+    max-height: 100vh;
+    background: #05060f;
+  }
+  canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    cursor: crosshair;
+  }
+  #hint {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 6px;
+    text-align: center;
+    color: #5a6b8c;
+    font-size: 11px;
+    letter-spacing: 0.12em;
+    pointer-events: none;
+    user-select: none;
+  }
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="game" width="960" height="600"></canvas>
+  <div id="hint">WASD / ARROWS MOVE &nbsp;·&nbsp; MOUSE AIM &nbsp;·&nbsp; CLICK / HOLD TO SHOOT &nbsp;·&nbsp; KEYBOARD ONLY: ARROWS AIM + SPACE SHOOTS &nbsp;·&nbsp; P PAUSE &nbsp;·&nbsp; R RESTART &nbsp;·&nbsp; M MUTE</div>
+</div>
+<script type="module" src="./src/game.js"></script>
+</body>
+</html>
